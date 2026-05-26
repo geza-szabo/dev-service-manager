@@ -1,0 +1,37 @@
+{
+  "name": "dev-service-manager",
+  "version": "0.1.0",
+  "description": "A tiny, dependency-free process manager for local dev services that both humans and AI agents can share.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "services": "./services.mjs",
+    "services-monitor": "./services-monitor.mjs"
+  },
+  "files": [
+    "services.mjs",
+    "services-monitor.mjs",
+    "_shared.mjs",
+    "service-manager.config.example.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "dev",
+    "process-manager",
+    "monorepo",
+    "ai-agents",
+    "claude-code",
+    "cursor",
+    "dev-server",
+    "service-manager",
+    "tail",
+    "sse"
+  ],
+  "scripts": {
+    "test:syntax": "node --check services.mjs && node --check services-monitor.mjs && node --check _shared.mjs && echo \"syntax ok\""
+  }
+}
