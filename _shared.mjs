@@ -179,15 +179,20 @@ export function pidLooksLikeOurs(pid, expectedStartedAtMs) {
 
 // ------------------------------------------------------------- port checks ----
 
+// Probe both IPv4 and IPv6 loopback: on modern Windows + Node 17+, `localhost`
+// resolves to ::1 first, and some dev servers (notably Angular's `ng serve`)
+// bind to ::1 only. An IPv4-only probe misses those listeners and reports the
+// service as not-listening even though it is.
 export function checkPort(port) {
-  return new Promise((resolve) => {
+  const probe = (host) => new Promise((resolve) => {
     const socket = new net.Socket();
     socket.setTimeout(500);
     socket.once('connect', () => { socket.destroy(); resolve(true); });
     socket.once('timeout', () => { socket.destroy(); resolve(false); });
     socket.once('error',   () => { socket.destroy(); resolve(false); });
-    socket.connect(port, '127.0.0.1');
+    socket.connect(port, host);
   });
+  return Promise.all([probe('127.0.0.1'), probe('::1')]).then(([v4, v6]) => v4 || v6);
 }
 
 export function httpHealth(port, urlPath, expectStatus = 'ok') {
