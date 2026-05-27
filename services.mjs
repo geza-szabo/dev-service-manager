@@ -170,6 +170,20 @@ async function startOne(svc, blockedSet) {
   const portUp = await waitFor(() => checkPort(svc.port), { timeoutMs: portTimeoutMs });
   if (!portUp) {
     console.error(`${COLOR.red}${svc.name}:${COLOR.reset} port ${svc.port} did not open within ${portTimeoutMs/1000}s — check \`services logs ${svc.name} --tail 100\``);
+    // Kill the wrapper tree AND clean state. Otherwise a slow build (e.g.
+    // `nx build --skip-nx-cache`) that finishes after the timeout would still
+    // spawn its child, bind the port, and surface as `unmanaged` on the next
+    // status call — with the .pid file pointing at the now-dead wrapper.
+    // Better to fail cleanly and let the user retry with a longer
+    // startTimeoutSec than to leave orphan processes + stale state behind.
+    // Apply the same PID-reuse guard stopOne uses: only kill if the PID still
+    // looks like the wrapper we spawned (image + start time within tolerance).
+    const timeoutMeta = await readMeta(svc.name);
+    const expectedStart = timeoutMeta?.startedAt ? Date.parse(timeoutMeta.startedAt) : undefined;
+    if (isAlive(child.pid) && pidLooksLikeOurs(child.pid, expectedStart)) {
+      killTree(child.pid);
+    }
+    await cleanupState(svc.name);
     return 'failed';
   }
 
