@@ -46,12 +46,23 @@ The pattern under all of these: **state lives in a place neither you nor the age
 
 ## Quick start
 
+### Easiest: let Claude Code install it for you
+
+From your own repo, paste this into Claude Code (or Cursor in agent mode):
+
+> Read https://github.com/geza-szabo/dev-service-manager — the README and the three `.mjs` source files. Then install it into this repo: copy `services.mjs`, `services-monitor.mjs`, and `_shared.mjs` into `scripts/sm/`, create a `service-manager.config.mjs` at the repo root tailored to the services, ports, package scripts, and migrations you can detect in this codebase, add `services` / `monitor:web` aliases to `package.json`, and add `.dev-services/` to `.gitignore`. Then run `pnpm services status` to confirm wiring works, and append the "agent contract" rules from the README to `CLAUDE.md` (or `AGENTS.md`) so future agent sessions follow them.
+
+The agent reads the repo, makes the config match your actual stack, and leaves you with a working setup in one turn.
+
+### Manual
+
 ```bash
-# 1. Drop the three files into your repo (or install from npm — coming soon)
-mkdir scripts/sm && cd scripts/sm
-curl -O https://raw.githubusercontent.com/<you>/dev-service-manager/main/services.mjs
-curl -O https://raw.githubusercontent.com/<you>/dev-service-manager/main/services-monitor.mjs
-curl -O https://raw.githubusercontent.com/<you>/dev-service-manager/main/_shared.mjs
+# 1. Drop the three files into your repo
+mkdir -p scripts/sm && cd scripts/sm
+curl -O https://raw.githubusercontent.com/geza-szabo/dev-service-manager/main/services.mjs
+curl -O https://raw.githubusercontent.com/geza-szabo/dev-service-manager/main/services-monitor.mjs
+curl -O https://raw.githubusercontent.com/geza-szabo/dev-service-manager/main/_shared.mjs
+curl -O https://raw.githubusercontent.com/geza-szabo/dev-service-manager/main/service-manager.config.example.mjs
 cd ../..
 
 # 2. Configure (copy and edit the example)
