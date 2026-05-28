@@ -31,6 +31,7 @@ import {
   readPid, readMeta, isAlive, pidLooksLikeOurs, findPortOwnerPid,
   checkPort, httpHealth, waitFor, serviceState, formatUptime,
   getProcessStartTimeMs, normalizeCommand, buildWinCmdLine,
+  snapshotProcesses, findSupervisorChain,
 } from './_shared.mjs';
 
 const COLOR = process.stdout.isTTY ? {
@@ -118,10 +119,36 @@ async function startOne(svc, blockedSet) {
     console.log(`${COLOR.green}${svc.name}:${COLOR.reset} ready`);
     return 'already';
   }
+  // Pre-spawn orphan cleanup: if a previous manager session recorded a
+  // supervisor chain and any chain entry is still alive (a watcher process
+  // that out-survived its parent and keeps respawning its worker), kill it
+  // before we spawn a parallel chain. Without this, a watcher that's
+  // currently between worker respawns hides from the port-only state check —
+  // `serviceState` reports `stopped`, we spawn a second tree, and now two
+  // watchers fight for the port (EADDRINUSE crash loop).
+  //
+  // Only acts on recorded chain pids that still pass the PID-recycle guard,
+  // so we never touch processes the manager didn't start.
+  {
+    const prevMeta = await readMeta(svc.name);
+    const aliveEntries = (prevMeta?.supervisorChain ?? [])
+      .filter((e) => e && Number.isFinite(e.pid) && isAlive(e.pid) && pidLooksLikeOurs(e.pid, e.startedAtMs));
+    if (aliveEntries.length > 0) {
+      const top = aliveEntries[aliveEntries.length - 1];
+      console.log(`${COLOR.yellow}${svc.name}:${COLOR.reset} found ${aliveEntries.length} orphan supervisor process(es) from a previous session (pids: ${aliveEntries.map(e => e.pid).join(', ')}); cleaning up before start.`);
+      killTree(top.pid);
+      await waitFor(async () => !(await checkPort(svc.port)), { timeoutMs: 5_000, intervalMs: 200 });
+    }
+  }
+
   if (st.state === 'unmanaged') {
-    console.error(`${COLOR.red}${svc.name}:${COLOR.reset} port ${svc.port} is in use by an UNMANAGED process. ` +
-      `Refusing to adopt it. Stop that process, then retry.`);
-    return 'failed';
+    // Re-check the port after orphan cleanup above: only refuse if something
+    // we couldn't account for is still holding it.
+    if (await checkPort(svc.port)) {
+      console.error(`${COLOR.red}${svc.name}:${COLOR.reset} port ${svc.port} is in use by an UNMANAGED process. ` +
+        `Refusing to adopt it. Stop that process, then retry.`);
+      return 'failed';
+    }
   }
 
   const pidPath = await pidFile(svc.name);
@@ -197,6 +224,19 @@ async function startOne(svc, blockedSet) {
     meta.wrapperPid = child.pid;
     const actualStart = getProcessStartTimeMs(ownerPid);
     if (actualStart != null) meta.startedAt = new Date(actualStart).toISOString();
+    // Record the supervisor chain (worker → wrappers → topmost ancestor that
+    // is still one of our expected images). `stop` taskkill /T /F's the
+    // topmost living entry, which takes out the entire watcher tree in one
+    // shot — not just the leaf worker the supervisor would otherwise
+    // respawn. Each entry carries a startedAt snapshot for PID-recycle
+    // protection at kill time.
+    const chainPids = findSupervisorChain(snapshotProcesses(), ownerPid, process.pid);
+    if (chainPids.length > 0) {
+      meta.supervisorChain = chainPids.map((p) => ({
+        pid: p,
+        startedAtMs: getProcessStartTimeMs(p),
+      }));
+    }
     writeFileSync(await metaFile(svc.name), JSON.stringify(meta, null, 2));
   }
 
@@ -228,6 +268,8 @@ async function cmdStop(target) {
 
 async function stopOne(svc) {
   const pid = await readPid(svc.name);
+  const meta = await readMeta(svc.name);
+
   if (!pid) {
     const portOpen = await checkPort(svc.port);
     if (portOpen) {
@@ -241,10 +283,19 @@ async function stopOne(svc) {
 
   if (!isAlive(pid)) {
     console.log(`${COLOR.dim}${svc.name}:${COLOR.reset} stale pid file (pid ${pid} not alive) — cleaning`);
+    // Even with the leaf dead, a supervisor higher in the chain may still be
+    // alive and respawning workers. Walk the recorded chain and kill the
+    // topmost living entry so a subsequent `start` doesn't race a watcher
+    // that's about to grab the port back.
+    killSupervisorOrWorker(meta, pid);
+    const portClosed = await waitFor(async () => !(await checkPort(svc.port)), { timeoutMs: 5_000, intervalMs: 200 });
     await cleanupState(svc.name);
+    if (!portClosed) {
+      console.error(`${COLOR.yellow}${svc.name}:${COLOR.reset} cleaned stale state but port ${svc.port} is still open — something else may be listening`);
+      return false;
+    }
     return true;
   }
-  const meta = await readMeta(svc.name);
   const expectedStart = meta?.startedAt ? Date.parse(meta.startedAt) : undefined;
   if (!pidLooksLikeOurs(pid, expectedStart)) {
     console.error(`${COLOR.red}${svc.name}:${COLOR.reset} pid ${pid} is alive but does not look like a process we spawned. ` +
@@ -254,7 +305,13 @@ async function stopOne(svc) {
   }
 
   console.log(`${COLOR.cyan}${svc.name}:${COLOR.reset} stopping pid ${pid}…`);
-  killTree(pid);
+  // Prefer killing the topmost living supervisor recorded at start time —
+  // taskkill /T /F propagates down through the whole watcher tree (e.g.
+  // tsc-watch → cmd.exe → node main.js for a Nest dev server), so the
+  // supervisor can't respawn the worker right after we kill it. Falls back
+  // to the worker pid when no chain was recorded (older meta format) or
+  // every chain entry is gone / has been PID-recycled.
+  killSupervisorOrWorker(meta, pid);
 
   const gone = await waitFor(() => Promise.resolve(!isAlive(pid)), { timeoutMs: 10_000, intervalMs: 250 });
   if (!gone) {
@@ -279,6 +336,23 @@ function killTree(pid) {
     try { process.kill(-pid, 'SIGTERM'); } catch {}
     setTimeout(() => { try { process.kill(-pid, 'SIGKILL'); } catch {} }, 3000).unref?.();
   }
+}
+
+// Kill the topmost still-alive entry in the recorded supervisor chain. Falls
+// back to the worker pid when no chain is recorded or every chain entry has
+// died / been PID-recycled. Iterating top-down means we kill at the highest
+// surviving ancestor, so taskkill /T takes out everything beneath it in one
+// shot — the worker dies with its supervisor and can't be respawned.
+function killSupervisorOrWorker(meta, workerPid) {
+  const chain = Array.isArray(meta?.supervisorChain) ? meta.supervisorChain : [];
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const entry = chain[i];
+    if (!entry || !Number.isFinite(entry.pid) || !isAlive(entry.pid)) continue;
+    if (!pidLooksLikeOurs(entry.pid, entry.startedAtMs)) continue;
+    killTree(entry.pid);
+    return;
+  }
+  killTree(workerPid);
 }
 
 async function cleanupState(name) {
