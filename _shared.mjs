@@ -297,6 +297,86 @@ export function formatUptime(sec) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+// ---------------------------------------------------------- process tree ----
+
+// One-shot system process listing used by the supervisor-chain logic. Returns a
+// Map<pid, { pid, ppid, name, cmd }>. Fetching everything in a single shell
+// call is dramatically cheaper than re-invoking PowerShell / ps per pid, which
+// matters when walking 5-10 hops up the parent tree to find the supervisor.
+export function snapshotProcesses() {
+  if (IS_WIN) {
+    const ps = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress";
+    const res = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
+      { encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+    if (res.status !== 0 || !res.stdout) return new Map();
+    let arr;
+    try { arr = JSON.parse(res.stdout); } catch { return new Map(); }
+    const list = Array.isArray(arr) ? arr : [arr];
+    const map = new Map();
+    for (const p of list) {
+      const pid = Number(p?.ProcessId);
+      if (!Number.isFinite(pid)) continue;
+      map.set(pid, {
+        pid,
+        ppid: Number(p.ParentProcessId) || 0,
+        name: String(p.Name || '').toLowerCase(),
+        cmd: String(p.CommandLine || ''),
+      });
+    }
+    return map;
+  }
+  const res = spawnSync('ps', ['-axo', 'pid=,ppid=,comm=,args='],
+    { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 16 * 1024 * 1024 });
+  if (res.status !== 0 || !res.stdout) return new Map();
+  const map = new Map();
+  for (const line of res.stdout.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    map.set(pid, {
+      pid,
+      ppid: Number(m[2]) || 0,
+      name: m[3].split(/[\\/]/).pop().toLowerCase(),
+      cmd: m[4],
+    });
+  }
+  return map;
+}
+
+// The same image whitelist used by pidImageMatches — supervisors are spawned
+// via the same wrappers as the worker (cmd.exe / pnpm / node / etc.), so we
+// reuse the set when deciding when to stop walking up the tree.
+const SUPERVISOR_IMAGE_NAMES_WIN = new Set(['cmd.exe', 'node.exe', 'pnpm.exe', 'pnpm.cmd', 'npm.exe', 'npm.cmd', 'yarn.exe', 'yarn.cmd']);
+const SUPERVISOR_IMAGE_POSIX_RE = /^(node|pnpm|npm|yarn|sh|bash|dash|zsh)$/;
+function isSupervisorImage(name) {
+  return IS_WIN ? SUPERVISOR_IMAGE_NAMES_WIN.has(name) : SUPERVISOR_IMAGE_POSIX_RE.test(name);
+}
+
+// Walk parents up from workerPid, returning the chain of pids (worker first,
+// topmost ancestor last) until we hit a non-supervisor image, a dead parent,
+// stopAtPid, pid 0/4 (Windows system), or the hop limit. `services.mjs`
+// records this chain at spawn time so `stop` can taskkill /T /F the topmost
+// living entry — that takes out the whole watcher tree (tsc-watch, ng serve,
+// next dev, …) instead of just the leaf node worker the supervisor would
+// otherwise respawn.
+export function findSupervisorChain(snapshot, workerPid, stopAtPid) {
+  const chain = [];
+  const seen = new Set();
+  let current = workerPid;
+  for (let i = 0; i < 20; i++) {
+    if (!current || seen.has(current)) break;
+    seen.add(current);
+    const info = snapshot.get(current);
+    if (!info) break;
+    if (!isSupervisorImage(info.name)) break;
+    chain.push(current);
+    const parent = info.ppid;
+    if (!parent || parent === stopAtPid || parent === 0 || parent === 4) break;
+    current = parent;
+  }
+  return chain;
+}
+
 // Normalize a command (string or string[]) into [cmd, args] suitable for spawn.
 // String form is split on whitespace (use the array form if any arg contains
 // spaces — quoting is then handled correctly via buildWinCmdLine on Windows).
